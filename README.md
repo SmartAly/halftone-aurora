@@ -21,7 +21,7 @@
 
 <img src="./docs/preview.svg" width="560" alt="Halftone Aurora 预览：RGB 点阵中漂移的光晕"/>
 
-*预览图为着色器某一时刻的矢量还原；实时动画见在线预览。四个时刻的对照图见 [docs/preview.jpg](./docs/preview.jpg)。*
+*预览图为着色器某一时刻的矢量还原；实时动画见在线预览。*
 
 </div>
 
