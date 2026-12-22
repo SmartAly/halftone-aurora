@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Halftone Aurora · 点阵色散流光</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#050506;color:#eee;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow:hidden}
+  .stage{position:relative;width:min(86vw,560px);height:min(86vw,560px);border-radius:64px;overflow:hidden;background:#070708;box-shadow:0 30px 90px rgba(0,0,0,.8),0 0 0 1px rgba(255,255,255,.05)}
+  canvas{display:block;width:100%;height:100%}
+  .panel{position:fixed;right:20px;top:20px;width:248px;padding:14px 16px;border-radius:16px;background:rgba(18,18,22,.82);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.1);font-size:12px;line-height:1.5}
+  .panel h3{font-size:13px;font-weight:600;margin-bottom:10px;display:flex;justify-content:space-between}
+  .row{margin-bottom:10px}.row label{display:flex;justify-content:space-between;color:#aaa;margin-bottom:4px}
+  .row input{width:100%;accent-color:#8fb3ff}
+  button{width:100%;padding:7px;border-radius:9px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);color:#fff;cursor:pointer}
+  #modeTag{font-size:10px;color:#7fa6ff}
+</style>
+</head>
+<body>
+<div class="stage"><canvas id="c"></canvas></div>
+<div class="panel">
+  <h3><span>参数控制</span><span id="modeTag">WebGL</span></h3>
+  <div class="row"><label><span>点阵密度</span><span id="vDens">108</span></label><input id="dens" type="range" min="56" max="168" value="108"></div>
+  <div class="row"><label><span>流速</span><span id="vSpd">0.55</span></label><input id="spd" type="range" min="0.1" max="2" step="0.05" value="0.55"></div>
+  <div class="row"><label><span>色散强度</span><span id="vDisp">1.00</span></label><input id="disp" type="range" min="0" max="2" step="0.05" value="1"></div>
+  <div class="row"><label><span>边缘柔光</span><span id="vEdge">1.00</span></label><input id="edge" type="range" min="0" max="1.8" step="0.05" value="1"></div>
+  <button id="toggle">暂停</button>
+</div>
+<script>
+const canvas=document.getElementById('c');
+const ui={};['dens','spd','disp','edge','toggle','modeTag'].forEach(k=>ui[k]=document.getElementById(k));
+['dens','spd','disp','edge'].forEach(k=>ui[k].addEventListener('input',()=>{
+  document.getElementById('v'+k[0].toUpperCase()+k.slice(1)).textContent=(+ui[k].value).toFixed(k==='dens'?0:2);
+}));
+let running=true,start=performance.now(),pausedAt=0;
+ui.toggle.onclick=()=>{running=!running;if(!running)pausedAt=performance.now();else start+=performance.now()-pausedAt;ui.toggle.textContent=running?'暂停':'播放';};
+function resize(){const r=canvas.getBoundingClientRect(),dpr=Math.min(devicePixelRatio||1,2);
+  const w=Math.max(2,Math.round(r.width*dpr)),h=Math.max(2,Math.round(r.height*dpr));
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}}
+addEventListener('resize',resize);resize();
+
+const vsSrc="attribute vec2 a_pos;void main(){gl_Position=vec4(a_pos,0.,1.);}";
+/* 核心思路（对照参考视频逐帧拆的）：
+   1. 光不是一条带，而是 2~3 团大而软的光晕在框内缓慢漂移（李萨如轨迹），
+      亮到哪、点阵就亮到哪，框的其余部分几乎纯黑。
+   2. 点阵是半调网屏：点半径随光强长大，暗处只剩极小的暗点；
+      每颗点拆成 R/G/B 三个子点沿径向错开，就是视频里的彩色颗粒感。
+   3. 网格整体旋转约 14°，和视频里斜向的点阵纹理一致。
+   4. 边缘柔光只在光晕贴近边框时出现（光强 × 距边距离），不是四周均匀发光。
+   5. 底色几乎不发光——光全部由点承载，这是和上一版最大的区别。 */
+const fsSrc=`
+precision highp float;
+uniform vec2 u_res;uniform float u_time,u_dens,u_spd,u_disp,u_edge;
+
+/* 一团光晕：椭圆高斯，带缓慢呼吸 */
+float blob(vec2 p,vec2 c,vec2 rad,float rot){
+  vec2 q=p-c;float s=sin(rot),co=cos(rot);
+  q=mat2(co,-s,s,co)*q;q/=rad;
+  return exp(-dot(q,q)*2.1);
+}
+/* 光强场：三团光晕沿不同轨迹漂移 + 一道极淡的斜扫光 */
+float field(vec2 p,float t){
+  vec2 c1=vec2(cos(t*0.31)*0.78,sin(t*0.23+1.2)*0.72);
+  vec2 c2=vec2(cos(t*0.19+2.6)*0.85,sin(t*0.27+0.4)*0.80);
+  vec2 c3=vec2(sin(t*0.13+4.0)*0.55,cos(t*0.17+2.0)*0.60);
+  float f=blob(p,c1,vec2(0.82,0.62),t*0.10)*1.00
+         +blob(p,c2,vec2(0.68,0.86),-t*0.08)*0.72
+         +blob(p,c3,vec2(0.52,0.52),0.0)*0.45;
+  float sweep=exp(-pow(dot(p,vec2(0.72,0.69))-1.35*sin(t*0.21),2.0)*1.1)*0.16;
+  f+=sweep;
+  return 1.0-exp(-f*1.25);           /* 软饱和，避免中心烧白 */
+}
+float dotMask(vec2 cell,float rad){
+  float aa=0.85*u_dens/u_res.x+0.010;  /* 约一个像素的抗锯齿宽度（cell 单位） */
+  return 1.0-smoothstep(rad-aa,rad+aa,length(cell));
+}
+void main(){
+  vec2 uv=gl_FragCoord.xy/u_res;
+  vec2 p=uv*2.0-1.0;p.y=-p.y;
+  float t=u_time*u_spd;
+
+  /* 径向色散方向（由中心向外，固定不自转） */
+  vec2 radial=p/(length(p)+0.30);
+  vec2 shift=radial*0.045*u_disp;
+  /* R/G/B 各采一次光场，错位采样本身就产生色边 */
+  float fR=field(p+shift,t),fG=field(p,t),fB=field(p-shift,t);
+  float f=fG;
+
+  /* 旋转点阵网格 */
+  float ang=0.24;float s=sin(ang),co=cos(ang);
+  vec2 guv=mat2(co,-s,s,co)*(uv-0.5)+0.5;
+  vec2 grid=guv*u_dens;
+  vec2 cell=fract(grid)-0.5;
+  /* 子点错开方向也转进网格坐标系 */
+  vec2 rdir=mat2(co,-s,s,co)*radial;
+  float sub=u_disp*(0.09+0.20*f);     /* 越亮，RGB 分得越开 */
+
+  /* 半调：半径随光强生长，暗处只留针尖 */
+  float rad=mix(0.050,0.255,pow(f,0.75));
+  float mR=dotMask(cell+rdir*sub,rad*(0.75+0.45*fR));
+  float mG=dotMask(cell,         rad*(0.75+0.45*fG));
+  float mB=dotMask(cell-rdir*sub,rad*(0.75+0.45*fB));
+
+  /* 子点颜色：偏粉的红、近白的绿、偏青的蓝，强度由各自光场决定 */
+  vec3 col=vec3(0.012,0.012,0.015);
+  col+=vec3(1.00,0.26,0.20)*mR*pow(fR,1.35)*0.90;
+  col+=vec3(0.38,1.00,0.48)*mG*pow(fG,1.35)*0.55;
+  col+=vec3(0.22,0.48,1.00)*mB*pow(fB,1.35)*0.95;
+  /* 点间极淡的辉光，把点阵粘成一团光，但不糊成渐变 */
+  col+=vec3(0.75,0.82,0.95)*pow(f,2.6)*0.055;
+
+  /* 边缘柔光：距边越近越亮，但只在光晕贴边处发光 */
+  vec2 e=abs(p);
+  float dEdge=1.0-max(e.x,e.y);
+  float rim=exp(-max(dEdge,0.0)*7.5)*pow(f,1.4);
+  float rimCore=exp(-max(dEdge,0.0)*26.0)*pow(f,1.1);
+  vec3 rimTint=mix(vec3(0.55,0.72,1.0),vec3(1.0,0.78,0.66),
+                   0.5+0.5*sin((p.x-p.y)*1.6+t*0.5));
+  col+=rimTint*rim*0.30*u_edge;
+  col+=vec3(0.92,0.95,1.0)*rimCore*0.42*u_edge;
+
+  /* 抗色带颗粒 + 柔和色调映射 */
+  float n=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453);
+  col+=(n-0.5)*0.010;
+  col=1.0-exp(-col*1.55);
+  gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);
+}`;
+function initGL(){
+  const gl=canvas.getContext('webgl',{antialias:false})||canvas.getContext('experimental-webgl');
+  if(!gl)return null;
+  gl.getExtension('OES_standard_derivatives');
+  const compile=(type,src)=>{const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);
+    if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS)){console.error(gl.getShaderInfoLog(sh));return null;}return sh;};
+  const vs=compile(gl.VERTEX_SHADER,vsSrc),fs=compile(gl.FRAGMENT_SHADER,fsSrc);
+  if(!vs||!fs)return null;
+  const prog=gl.createProgram();gl.attachShader(prog,vs);gl.attachShader(prog,fs);gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS)){console.error(gl.getProgramInfoLog(prog));return null;}
+  gl.useProgram(prog);
+  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  const loc=gl.getAttribLocation(prog,'a_pos');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  const U=n=>gl.getUniformLocation(prog,n);
+  return{gl,uRes:U('u_res'),uTime:U('u_time'),uDens:U('u_dens'),uSpd:U('u_spd'),uDisp:U('u_disp'),uEdge:U('u_edge')};
+}
+const g=initGL();
+if(g){
+  (function frame(now){
+    if(running){resize();g.gl.viewport(0,0,canvas.width,canvas.height);
+      g.gl.uniform2f(g.uRes,canvas.width,canvas.height);
+      g.gl.uniform1f(g.uTime,(now-start)*0.001);
+      g.gl.uniform1f(g.uDens,+ui.dens.value);g.gl.uniform1f(g.uSpd,+ui.spd.value);
+      g.gl.uniform1f(g.uDisp,+ui.disp.value);g.gl.uniform1f(g.uEdge,+ui.edge.value);
+      g.gl.drawArrays(g.gl.TRIANGLE_STRIP,0,4);}
+    requestAnimationFrame(frame);
+  })(performance.now());
+}else{ui.modeTag.textContent='WebGL 不可用';}
+</script>
+</body>
+</html>
